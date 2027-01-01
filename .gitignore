@@ -1,0 +1,36 @@
+# Data files (large / proprietary — download separately)
+data/
+*.segy
+*.sgy
+*.zip
+*.tar.gz
+
+# Compiled binaries and Blood toolchain
+toolchain/
+segy-reader-release
+segy-reader-nolto
+segy-reader-native
+segy-reader-bin
+hello-bench
+src/
+
+# Scratch directories
+hello/
+
+# Benchmark plot outputs
+benchmarks/
+
+# pixi environments
+pixi.toml
+pixi.lock
+.pixi/
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+
+# Excluded deliverables
+report/linkedin_post.txt
+report/medium_article.docx
+report/blood_segy_report.md

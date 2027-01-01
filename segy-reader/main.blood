@@ -1,0 +1,340 @@
+namespace segy_reader
+
+// ---- Big-endian byte readers ----
+
+fn read_be_u16(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 8) | data[off + 1].to_u32()
+}
+
+fn read_be_i16(data: [u8], off: u64) -> i64 {
+    let u = read_be_u16(data, off)
+    if u >= 0x8000u32 { u.to_i64() - 0x10000i64 } else { u.to_i64() }
+}
+
+fn read_be_u32(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24) | (data[off + 1].to_u32() << 16) |
+    (data[off + 2].to_u32() << 8) | data[off + 3].to_u32()
+}
+
+fn read_be_i32(data: [u8], off: u64) -> i64 {
+    let u = read_be_u32(data, off)
+    if u >= 0x80000000u32 { u.to_i64() - 0x100000000i64 } else { u.to_i64() }
+}
+
+// ---- IBM float → IEEE f32 via bit manipulation only (no pow, no fp mul for exponent) ----
+// IBM format: sign(1) | hex_exp(7, bias=64) | mantissa(24)
+// value = (-1)^sign × (mantissa/2^24) × 16^(hex_exp − 64)
+//
+// IEEE biased_exp = 4×hex_exp − 130 − shift
+// where shift = number of leading zeros in the 24-bit mantissa's top nibble.
+//
+// Fast normalization via top-nibble: for normalized IBM floats the leading hex
+// digit is nonzero, so the top nibble (mantissa >> 20) is in 1..15.
+// shift ∈ {0,1,2,3}:
+//   nibble ≥ 8  → shift 0   (bit 23 is already set)
+//   nibble ≥ 4  → shift 1
+//   nibble ≥ 2  → shift 2
+//   nibble = 1  → shift 3
+// This replaces the data-dependent while loop with branch-predictable comparisons
+// and allows the compiler to use CMOV or unroll without loop overhead.
+
+fn ibm_bits_to_f32(raw: u32) -> f32 {
+    if raw == 0u32 { return std.f32.from_bits(0u32) }
+
+    let sign = raw >> 31
+    let hex_e = (raw >> 24) & 0x7fu32
+    let mantissa = raw & 0xffffffu32
+
+    if mantissa == 0u32 { return std.f32.from_bits(sign << 31) }
+
+    let top = mantissa >> 20   // top 4 bits of 24-bit mantissa (1..15 for normalized IBM)
+    let shift: u32 = if top >= 8u32 { 0u32 }
+        else if top >= 4u32 { 1u32 }
+        else if top >= 2u32 { 2u32 }
+        else { 3u32 }
+    let m = mantissa << shift
+
+    let ieee_exp = (hex_e << 2).to_i32() - 130i32 - shift.to_i32()
+
+    if ieee_exp <= 0i32 { return std.f32.from_bits(sign << 31) }
+    if ieee_exp >= 255i32 {
+        return std.f32.from_bits((sign << 31) | 0x7f800000u32)
+    }
+
+    std.f32.from_bits((sign << 31) | (ieee_exp.to_u32() << 23) | (m & 0x7fffffu32))
+}
+
+fn read_ibm_f64(data: [u8], off: u64) -> f64 {
+    ibm_bits_to_f32(read_be_u32(data, off)).to_f64()
+}
+
+fn read_ieee_f64(data: [u8], off: u64) -> f64 {
+    std.f32.from_bits(read_be_u32(data, off)).to_f64()
+}
+
+// Format 3: big-endian signed 16-bit integer → f64
+fn read_i16_f64(data: [u8], off: u64) -> f64 {
+    read_be_i16(data, off).to_f64()
+}
+
+// ---- SEG-Y file info ----
+
+struct SegyInfo {
+    n_traces: u64,
+    n_samples: u64,
+    sample_interval_us: i64,
+    data_format: i64,
+    bytes_per_sample: u64,
+    trace_stride: u64,
+}
+
+fn parse_info(data: [u8]) -> SegyInfo fails { std.Malformed } {
+    if data.len() < 3600u64 { fail std.Malformed { at: 0 } }
+    let bh = 3200u64
+    let sample_interval = read_be_i16(data, bh + 16)
+    let n_samples_raw = read_be_i16(data, bh + 20)
+    let data_format = read_be_i16(data, bh + 24)
+    if n_samples_raw <= 0i64 { fail std.Malformed { at: bh + 20 } }
+    let n_samples = n_samples_raw.to_u64()
+    let bytes_per_sample: u64 = if data_format == 3i64 { 2 } else { 4 }
+    let trace_stride = 240 + n_samples * bytes_per_sample
+    let n_traces = (data.len() - 3600) / trace_stride
+    SegyInfo {
+        n_traces, n_samples, sample_interval_us: sample_interval,
+        data_format, bytes_per_sample, trace_stride,
+    }
+}
+
+// ---- Benchmark modes ----
+
+// Sequential: sum all samples (force CPU to touch every byte of data)
+fn bench_sequential(data: [u8], info: SegyInfo) -> f64 {
+    let acc: f64 = 0.0
+    let fmt = info.data_format
+    let trace_hdr = 240u64
+    let sample_bytes = info.n_samples * info.bytes_per_sample
+    let bps = info.bytes_per_sample
+    for i in 0..info.n_traces {
+        let data_off = 3600 + i * info.trace_stride + trace_hdr
+        let end_off = data_off + sample_bytes
+        let off = data_off
+        // Format dispatch outside innermost expression for speed
+        if fmt == 1i64 {
+            while off < end_off {
+                acc = acc + read_ibm_f64(data, off)
+                off = off + bps
+            }
+        } else if fmt == 3i64 {
+            while off < end_off {
+                acc = acc + read_i16_f64(data, off)
+                off = off + bps
+            }
+        } else {
+            while off < end_off {
+                acc = acc + read_ieee_f64(data, off)
+                off = off + bps
+            }
+        }
+    }
+    acc
+}
+
+// Header scan: sum inline + crossline numbers across all traces
+fn bench_headers(data: [u8], info: SegyInfo) -> i64 {
+    let acc: i64 = 0i64
+    for i in 0..info.n_traces {
+        let trace_off = 3600 + i * info.trace_stride
+        let il = read_be_i32(data, trace_off + 188)
+        let xl = read_be_i32(data, trace_off + 192)
+        acc = acc + il + xl
+    }
+    acc
+}
+
+// Random access: visit count traces at LCG positions, read 10 samples each.
+// Uses while + pre-read raw bytes to avoid Blood v0.0.28 codegen bugs with
+// for-range outer vars and [u8] conditionals.
+fn bench_random(data: [u8], info: SegyInfo, count: u64) -> f64 {
+    let acc: f64 = 0.0
+    let n_traces = info.n_traces
+    let trace_stride = info.trace_stride
+    let bps = info.bytes_per_sample
+    let fmt = info.data_format
+    let rng: u64 = 42
+    let outer: u64 = 0
+    while outer < count {
+        rng = ((rng * 1664525) + 1013904223) % n_traces
+        let base = 3600 + rng * trace_stride + 240
+        if fmt == 3i64 {
+            acc = acc + read_i16_f64(data, base)
+            acc = acc + read_i16_f64(data, base + bps)
+            acc = acc + read_i16_f64(data, base + bps * 2)
+            acc = acc + read_i16_f64(data, base + bps * 3)
+            acc = acc + read_i16_f64(data, base + bps * 4)
+            acc = acc + read_i16_f64(data, base + bps * 5)
+            acc = acc + read_i16_f64(data, base + bps * 6)
+            acc = acc + read_i16_f64(data, base + bps * 7)
+            acc = acc + read_i16_f64(data, base + bps * 8)
+            acc = acc + read_i16_f64(data, base + bps * 9)
+        } else if fmt == 1i64 {
+            acc = acc + ibm_bits_to_f32(read_be_u32(data, base)).to_f64()
+            acc = acc + ibm_bits_to_f32(read_be_u32(data, base + bps)).to_f64()
+            acc = acc + ibm_bits_to_f32(read_be_u32(data, base + bps * 2)).to_f64()
+            acc = acc + ibm_bits_to_f32(read_be_u32(data, base + bps * 3)).to_f64()
+            acc = acc + ibm_bits_to_f32(read_be_u32(data, base + bps * 4)).to_f64()
+            acc = acc + ibm_bits_to_f32(read_be_u32(data, base + bps * 5)).to_f64()
+            acc = acc + ibm_bits_to_f32(read_be_u32(data, base + bps * 6)).to_f64()
+            acc = acc + ibm_bits_to_f32(read_be_u32(data, base + bps * 7)).to_f64()
+            acc = acc + ibm_bits_to_f32(read_be_u32(data, base + bps * 8)).to_f64()
+            acc = acc + ibm_bits_to_f32(read_be_u32(data, base + bps * 9)).to_f64()
+        } else {
+            acc = acc + std.f32.from_bits(read_be_u32(data, base)).to_f64()
+            acc = acc + std.f32.from_bits(read_be_u32(data, base + bps)).to_f64()
+            acc = acc + std.f32.from_bits(read_be_u32(data, base + bps * 2)).to_f64()
+            acc = acc + std.f32.from_bits(read_be_u32(data, base + bps * 3)).to_f64()
+            acc = acc + std.f32.from_bits(read_be_u32(data, base + bps * 4)).to_f64()
+            acc = acc + std.f32.from_bits(read_be_u32(data, base + bps * 5)).to_f64()
+            acc = acc + std.f32.from_bits(read_be_u32(data, base + bps * 6)).to_f64()
+            acc = acc + std.f32.from_bits(read_be_u32(data, base + bps * 7)).to_f64()
+            acc = acc + std.f32.from_bits(read_be_u32(data, base + bps * 8)).to_f64()
+            acc = acc + std.f32.from_bits(read_be_u32(data, base + bps * 9)).to_f64()
+        }
+        outer = outer + 1
+    }
+    acc
+}
+
+// ---- JSON output ----
+
+@derive(std.Json)
+struct BenchResult {
+    mode: str,
+    traces: u64,
+    n_samples: u64,
+    bytes_read: u64,
+    elapsed_ms: i64,
+    mb_per_s: f64,
+    checksum: f64,
+}
+
+// ---- CLI entry point ----
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+
+        let file_path: str = ""
+        let mode: str = "sequential"
+        let count: u64 = 1000
+
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--file" {
+                i = i + 1
+                file_path = args[i].clone()
+            } else if arg == "--mode" {
+                i = i + 1
+                mode = args[i].clone()
+            } else if arg == "--count" {
+                i = i + 1
+                count = std.num.parse_u64(args[i])?
+            }
+            i = i + 1
+        }
+
+        if file_path == "" {
+            std.sys.Stdio.write_out("Usage: segy-reader --file <path> --mode <sequential|headers|random> [--count N]\n")?
+            return
+        }
+
+        let data = std.sys.Fs.read(file_path)?
+        let info = parse_info(data.view_of())?
+
+        let dr = data.view_of()
+        let n_traces = info.n_traces
+        let tr_stride = info.trace_stride
+        let bps = info.bytes_per_sample
+        let fmt = info.data_format
+
+        // Blood v0.0.28 codegen workaround: `for _ in 0..OUTER_LITERAL_VAR` inside
+        // any conditional block is catastrophically slow. Use a conditionally-assigned
+        // range bound so the for loop uses a dynamic range (fast path), runs 0 iterations
+        // for non-random modes, and sits at the top level (not nested in if-else).
+        let rand_count: u64 = if mode == "random" { count } else { 0 }
+        let rand_rng: u64 = 42
+
+        let t0 = std.sys.Clock.wall()
+        let checksum: f64 = 0.0
+        let bytes_read: u64 = 0
+
+        // Sequential and headers modes (called as functions, known-fast pattern)
+        if mode == "sequential" {
+            checksum = bench_sequential(data.view_of(), info)
+            bytes_read = n_traces * tr_stride
+        }
+        if mode == "headers" {
+            let hsum = bench_headers(data.view_of(), info)
+            checksum = hsum.to_f64()
+            bytes_read = n_traces * 240
+        }
+
+        // Random mode — loop always present in timer, runs 0 times for other modes
+        for _ in 0..rand_count {
+            rand_rng = ((rand_rng * 1664525) + 1013904223) % n_traces
+            let base = 3600 + rand_rng * tr_stride + 240
+            if fmt == 3i64 {
+                checksum = checksum + read_i16_f64(dr, base)
+                checksum = checksum + read_i16_f64(dr, base + bps)
+                checksum = checksum + read_i16_f64(dr, base + bps * 2)
+                checksum = checksum + read_i16_f64(dr, base + bps * 3)
+                checksum = checksum + read_i16_f64(dr, base + bps * 4)
+                checksum = checksum + read_i16_f64(dr, base + bps * 5)
+                checksum = checksum + read_i16_f64(dr, base + bps * 6)
+                checksum = checksum + read_i16_f64(dr, base + bps * 7)
+                checksum = checksum + read_i16_f64(dr, base + bps * 8)
+                checksum = checksum + read_i16_f64(dr, base + bps * 9)
+            } else if fmt == 1i64 {
+                checksum = checksum + ibm_bits_to_f32(read_be_u32(dr, base)).to_f64()
+                checksum = checksum + ibm_bits_to_f32(read_be_u32(dr, base + bps)).to_f64()
+                checksum = checksum + ibm_bits_to_f32(read_be_u32(dr, base + bps * 2)).to_f64()
+                checksum = checksum + ibm_bits_to_f32(read_be_u32(dr, base + bps * 3)).to_f64()
+                checksum = checksum + ibm_bits_to_f32(read_be_u32(dr, base + bps * 4)).to_f64()
+                checksum = checksum + ibm_bits_to_f32(read_be_u32(dr, base + bps * 5)).to_f64()
+                checksum = checksum + ibm_bits_to_f32(read_be_u32(dr, base + bps * 6)).to_f64()
+                checksum = checksum + ibm_bits_to_f32(read_be_u32(dr, base + bps * 7)).to_f64()
+                checksum = checksum + ibm_bits_to_f32(read_be_u32(dr, base + bps * 8)).to_f64()
+                checksum = checksum + ibm_bits_to_f32(read_be_u32(dr, base + bps * 9)).to_f64()
+            } else {
+                checksum = checksum + std.f32.from_bits(read_be_u32(dr, base)).to_f64()
+                checksum = checksum + std.f32.from_bits(read_be_u32(dr, base + bps)).to_f64()
+                checksum = checksum + std.f32.from_bits(read_be_u32(dr, base + bps * 2)).to_f64()
+                checksum = checksum + std.f32.from_bits(read_be_u32(dr, base + bps * 3)).to_f64()
+                checksum = checksum + std.f32.from_bits(read_be_u32(dr, base + bps * 4)).to_f64()
+                checksum = checksum + std.f32.from_bits(read_be_u32(dr, base + bps * 5)).to_f64()
+                checksum = checksum + std.f32.from_bits(read_be_u32(dr, base + bps * 6)).to_f64()
+                checksum = checksum + std.f32.from_bits(read_be_u32(dr, base + bps * 7)).to_f64()
+                checksum = checksum + std.f32.from_bits(read_be_u32(dr, base + bps * 8)).to_f64()
+                checksum = checksum + std.f32.from_bits(read_be_u32(dr, base + bps * 9)).to_f64()
+            }
+        }
+        if mode == "random" { bytes_read = count * (240 + 10 * bps) }
+
+        let t1 = std.sys.Clock.wall()
+        let elapsed_ms = (t1.ns - t0.ns) / 1000000i64
+        let elapsed_s = elapsed_ms.to_f64() / 1000.0
+        let mb_per_s: f64 = if elapsed_s > 0.0 {
+            bytes_read.to_f64() / 1048576.0 / elapsed_s
+        } else {
+            0.0
+        }
+
+        let result = BenchResult {
+            mode, traces: info.n_traces, n_samples: info.n_samples,
+            bytes_read, elapsed_ms, mb_per_s, checksum,
+        }
+
+        std.sys.Stdio.write_out(std.json.encode(result))?
+        std.sys.Stdio.write_out("\n")?
+    }
+}

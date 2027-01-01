@@ -1,0 +1,5 @@
+Package {
+    name: "segy_reader"
+    version: "0.1.0"
+    entry: "segy_reader.main"
+}
